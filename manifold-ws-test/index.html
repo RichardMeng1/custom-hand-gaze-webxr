@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WebXR WebSocket Test</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; overflow: hidden; color: #eee; font-family: monospace; }
+    #overlay {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 12px;
+      background: rgba(0,0,0,0.7);
+    }
+    #overlay input {
+      background: #16213e;
+      color: #eee;
+      border: 1px solid #0f3460;
+      padding: 6px 10px;
+      font-family: monospace;
+      font-size: 13px;
+      width: 260px;
+      border-radius: 4px;
+    }
+    #overlay button {
+      background: #0f3460;
+      color: #eee;
+      border: none;
+      padding: 6px 14px;
+      font-family: monospace;
+      font-size: 13px;
+      cursor: pointer;
+      border-radius: 4px;
+    }
+    #status {
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: bold;
+    }
+    .connected { background: #1b4332; color: #52b788; }
+    .disconnected { background: #3d0000; color: #e74c3c; }
+    .connecting { background: #3d3500; color: #f39c12; }
+    #info {
+      position: absolute;
+      bottom: 10px; left: 10px;
+      z-index: 10;
+      font-size: 11px;
+      color: #666;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <div id="overlay">
+    <input id="wsUrl" value="wss://localhost:3009">
+    <button onclick="toggleConnection()">Connect</button>
+    <span id="status" class="disconnected">Disconnected</span>
+  </div>
+
+  <div id="info">
+    Quest: adb reverse tcp:3009 tcp:3009 | Accept cert at https://localhost:3009
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+    // --- Scene setup ---
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0a0a1a);
+    scene.fog = new THREE.Fog(0x0a0a1a, 8, 25);
+
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 1.6, 3);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // VR button
+    const vrButton = VRButton.createButton(renderer);
+    document.body.appendChild(vrButton);
+
+    // Lighting
+    scene.add(new THREE.AmbientLight(0x404060, 1.5));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(3, 5, 3);
+    scene.add(dirLight);
+
+    // Ground
+    const groundGeo = new THREE.PlaneGeometry(20, 20);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x111122, roughness: 0.9 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // Grid
+    const grid = new THREE.GridHelper(20, 40, 0x222244, 0x1a1a30);
+    grid.position.y = 0.005;
+    scene.add(grid);
+
+    // --- Character (the cube that moves) ---
+    const charGeo = new THREE.BoxGeometry(0.3, 0.3, 0.3);
+    const charMat = new THREE.MeshStandardMaterial({
+      color: 0xe94560,
+      emissive: 0xe94560,
+      emissiveIntensity: 0.3,
+      roughness: 0.4,
+      metalness: 0.2,
+    });
+    const character = new THREE.Mesh(charGeo, charMat);
+    character.position.set(0, 0.15, 0);
+    scene.add(character);
+
+    // Glow ring under character
+    const ringGeo = new THREE.RingGeometry(0.2, 0.35, 32);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xe94560, transparent: true, opacity: 0.3, side: THREE.DoubleSide });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.01;
+    character.add(ring);
+
+    // --- Status indicator (floating sphere in VR) ---
+    const statusSphereGeo = new THREE.SphereGeometry(0.05, 16, 16);
+    const statusSphereMat = new THREE.MeshBasicMaterial({ color: 0xe74c3c });
+    const statusSphere = new THREE.Mesh(statusSphereGeo, statusSphereMat);
+    statusSphere.position.set(-0.5, 1.4, -1);
+    scene.add(statusSphere);
+
+    // Status text (canvas texture)
+    const statusCanvas = document.createElement('canvas');
+    statusCanvas.width = 512;
+    statusCanvas.height = 128;
+    const statusCtx = statusCanvas.getContext('2d');
+    const statusTexture = new THREE.CanvasTexture(statusCanvas);
+    const statusPanelGeo = new THREE.PlaneGeometry(0.8, 0.2);
+    const statusPanelMat = new THREE.MeshBasicMaterial({ map: statusTexture, transparent: true });
+    const statusPanel = new THREE.Mesh(statusPanelGeo, statusPanelMat);
+    statusPanel.position.set(0, 1.4, -1);
+    scene.add(statusPanel);
+
+    function updateVRStatus(text, color) {
+      statusSphereMat.color.setHex(color);
+      statusCtx.clearRect(0, 0, 512, 128);
+      statusCtx.fillStyle = 'rgba(0,0,0,0.6)';
+      statusCtx.roundRect(0, 0, 512, 128, 16);
+      statusCtx.fill();
+      statusCtx.font = 'bold 36px monospace';
+      statusCtx.fillStyle = '#' + color.toString(16).padStart(6, '0');
+      statusCtx.textAlign = 'center';
+      statusCtx.textBaseline = 'middle';
+      statusCtx.fillText(text, 256, 64);
+      statusTexture.needsUpdate = true;
+    }
+
+    updateVRStatus('Disconnected', 0xe74c3c);
+
+    // --- Movement trail ---
+    const trailDots = [];
+    function addTrailDot(x, z) {
+      const dotGeo = new THREE.SphereGeometry(0.03, 8, 8);
+      const dotMat = new THREE.MeshBasicMaterial({ color: 0xe94560, transparent: true, opacity: 0.4 });
+      const dot = new THREE.Mesh(dotGeo, dotMat);
+      dot.position.set(x, 0.03, z);
+      scene.add(dot);
+      trailDots.push({ mesh: dot, age: 0 });
+      if (trailDots.length > 50) {
+        const old = trailDots.shift();
+        scene.remove(old.mesh);
+        old.mesh.geometry.dispose();
+        old.mesh.material.dispose();
+      }
+    }
+
+    // --- WebSocket ---
+    let ws = null;
+    const STEP = 0.25;
+    const statusEl = document.getElementById('status');
+
+    function setStatus(text, cls, vrColor) {
+      statusEl.textContent = text;
+      statusEl.className = cls;
+      updateVRStatus(text, vrColor);
+    }
+
+    function moveCharacter(direction) {
+      addTrailDot(character.position.x, character.position.z);
+      switch (direction) {
+        case 'up':    character.position.z -= STEP; break;
+        case 'down':  character.position.z += STEP; break;
+        case 'left':  character.position.x -= STEP; break;
+        case 'right': character.position.x += STEP; break;
+      }
+    }
+
+    window.toggleConnection = function () {
+      if (ws && ws.readyState <= 1) {
+        ws.close();
+        return;
+      }
+      const url = document.getElementById('wsUrl').value.trim();
+      if (!url) return;
+
+      setStatus('Connecting...', 'connecting', 0xf39c12);
+
+      try {
+        ws = new WebSocket(url);
+      } catch (e) {
+        setStatus('Error', 'disconnected', 0xe74c3c);
+        return;
+      }
+
+      ws.onopen = function () {
+        setStatus('Connected', 'connected', 0x52b788);
+      };
+
+      ws.onmessage = function (evt) {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.type === 'move') {
+            moveCharacter(data.direction);
+          }
+        } catch (e) {}
+      };
+
+      ws.onclose = function () {
+        setStatus('Disconnected', 'disconnected', 0xe74c3c);
+      };
+
+      ws.onerror = function () {
+        setStatus('WS Error', 'disconnected', 0xe74c3c);
+      };
+    };
+
+    // --- Animation ---
+    const clock = new THREE.Clock();
+
+    renderer.setAnimationLoop(function () {
+      const t = clock.getElapsedTime();
+
+      // Bobbing character
+      character.position.y = 0.15 + Math.sin(t * 2) * 0.03;
+      character.rotation.y = t * 0.5;
+
+      // Pulse glow ring
+      ring.material.opacity = 0.2 + Math.sin(t * 3) * 0.1;
+
+      // Fade trail dots
+      for (const dot of trailDots) {
+        dot.age += 0.01;
+        dot.mesh.material.opacity = Math.max(0, 0.4 - dot.age * 0.1);
+      }
+
+      renderer.render(scene, camera);
+    });
+
+    // --- Resize ---
+    window.addEventListener('resize', function () {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>

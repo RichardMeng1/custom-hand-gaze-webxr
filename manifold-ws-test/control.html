@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Arrow Key Controller</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #1a1a2e;
+      color: #eee;
+      font-family: monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+    }
+    h1 { margin-bottom: 20px; font-size: 18px; }
+    #status {
+      padding: 6px 12px;
+      border-radius: 4px;
+      font-size: 13px;
+      font-weight: bold;
+      margin-bottom: 30px;
+    }
+    .connected { background: #1b4332; color: #52b788; }
+    .disconnected { background: #3d0000; color: #e74c3c; }
+    .keys {
+      display: grid;
+      grid-template-columns: 80px 80px 80px;
+      grid-template-rows: 80px 80px;
+      gap: 8px;
+    }
+    .key {
+      width: 80px;
+      height: 80px;
+      background: #16213e;
+      border: 2px solid #0f3460;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 28px;
+      transition: background 0.1s;
+      user-select: none;
+    }
+    .key.active {
+      background: #e94560;
+      border-color: #e94560;
+    }
+    .spacer { visibility: hidden; }
+    #lastSent {
+      margin-top: 20px;
+      font-size: 14px;
+      color: #888;
+    }
+  </style>
+</head>
+<body>
+  <h1>Arrow Key Controller</h1>
+  <div id="status" class="disconnected">Connecting...</div>
+
+  <div class="keys">
+    <div class="spacer"></div>
+    <div class="key" id="key-up" data-dir="up">^</div>
+    <div class="spacer"></div>
+    <div class="key" id="key-left" data-dir="left">&lt;</div>
+    <div class="key" id="key-down" data-dir="down">v</div>
+    <div class="key" id="key-right" data-dir="right">&gt;</div>
+  </div>
+
+  <div id="lastSent">Press arrow keys to send commands</div>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const lastSentEl = document.getElementById('lastSent');
+    let ws;
+
+    function connect() {
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(protocol + '//' + location.host);
+
+      ws.onopen = function () {
+        statusEl.textContent = 'Connected';
+        statusEl.className = 'connected';
+      };
+
+      ws.onclose = function () {
+        statusEl.textContent = 'Disconnected — reconnecting...';
+        statusEl.className = 'disconnected';
+        setTimeout(connect, 2000);
+      };
+
+      ws.onerror = function () {
+        statusEl.className = 'disconnected';
+      };
+    }
+
+    connect();
+
+    const keyMap = {
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+      ArrowLeft: 'left',
+      ArrowRight: 'right'
+    };
+
+    document.addEventListener('keydown', function (e) {
+      const dir = keyMap[e.key];
+      if (!dir) return;
+      e.preventDefault();
+
+      const keyEl = document.getElementById('key-' + dir);
+      if (keyEl) keyEl.classList.add('active');
+
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'move', direction: dir }));
+        lastSentEl.textContent = 'Sent: ' + dir;
+      }
+    });
+
+    document.addEventListener('keyup', function (e) {
+      const dir = keyMap[e.key];
+      if (!dir) return;
+      const keyEl = document.getElementById('key-' + dir);
+      if (keyEl) keyEl.classList.remove('active');
+    });
+
+    // Also support clicking/touching the key buttons
+    document.querySelectorAll('.key').forEach(function (el) {
+      el.addEventListener('pointerdown', function () {
+        const dir = el.dataset.dir;
+        el.classList.add('active');
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'move', direction: dir }));
+          lastSentEl.textContent = 'Sent: ' + dir;
+        }
+      });
+      el.addEventListener('pointerup', function () {
+        el.classList.remove('active');
+      });
+    });
+  </script>
+</body>
+</html>
