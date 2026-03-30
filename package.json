@@ -1,0 +1,11 @@
+{
+  "name": "custom-hand-gaze-webxr",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "device": "adb reverse tcp:3008 tcp:3008 && adb shell am start -a android.intent.action.VIEW -d 'http://localhost:3008/app.html' com.oculus.browser"
+  },
+  "dependencies": {}
+}

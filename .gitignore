@@ -1,0 +1,8 @@
+node_modules/
+dist/
+twa/
+.claude/
+.port
+.DS_Store
+.env
+*.pem
