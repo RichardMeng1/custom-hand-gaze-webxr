@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hand Control — Arrow Keys</title>
+  <style>
+    body {
+      margin: 0; background: #111; color: #0f0;
+      font-family: monospace; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; height: 100vh;
+    }
+    #status { font-size: 16px; margin-bottom: 20px; }
+    #info { font-size: 14px; line-height: 2; text-align: center; }
+    .key { display: inline-block; border: 1px solid #0f0; padding: 4px 10px; margin: 2px; border-radius: 4px; }
+    .active { background: #0f0; color: #000; }
+    #pos { margin-top: 20px; font-size: 18px; }
+  </style>
+</head>
+<body>
+  <div id="status">Connecting...</div>
+  <div id="info">
+    <span class="key" id="k-up">↑</span><br>
+    <span class="key" id="k-left">←</span>
+    <span class="key" id="k-down">↓</span>
+    <span class="key" id="k-right">→</span><br><br>
+    <span class="key" id="k-w">W</span> / <span class="key" id="k-s">S</span> — forward / back<br>
+    <span class="key" id="k-q">Q</span> / <span class="key" id="k-e">E</span> — rotate wrist<br>
+    <span class="key" id="k-1">1</span> / <span class="key" id="k-2">2</span> — open / close fist<br>
+    <span class="key" id="k-r">R</span> — reset position
+  </div>
+  <div id="pos">X: 0.00  Y: 1.40  Z: -0.50</div>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const posEl = document.getElementById('pos');
+
+    // Hand position and state
+    let handX = 0, handY = 1.4, handZ = -0.5;
+    let wristAngle = 0;
+    let fistAmount = 0; // 0 = open, 1 = closed
+    const MOVE_SPEED = 0.02;
+    const ROT_SPEED = 0.03;
+    const FIST_SPEED = 0.05;
+
+    // Open hand joint positions (relative to wrist, in meters, right hand palm-down)
+    const OPEN_HAND = [
+      [0, 0, 0],
+      [0.02, 0, -0.03], [0.04, 0, -0.06], [0.05, 0, -0.08], [0.06, 0, -0.10],
+      [0.02, 0, -0.04], [0.02, 0, -0.08], [0.02, 0, -0.11], [0.02, 0, -0.13], [0.02, 0, -0.15],
+      [0, 0, -0.04], [0, 0, -0.08], [0, 0, -0.115], [0, 0, -0.14], [0, 0, -0.16],
+      [-0.02, 0, -0.04], [-0.02, 0, -0.08], [-0.02, 0, -0.105], [-0.02, 0, -0.13], [-0.02, 0, -0.15],
+      [-0.04, 0, -0.035], [-0.04, 0, -0.065], [-0.04, 0, -0.085], [-0.04, 0, -0.10], [-0.04, 0, -0.115],
+    ];
+
+    // Closed fist — fingers curl toward palm
+    const CLOSED_HAND = [
+      [0, 0, 0],
+      [0.02, 0, -0.03], [0.04, -0.01, -0.05], [0.04, -0.02, -0.04], [0.04, -0.03, -0.03],
+      [0.02, 0, -0.04], [0.02, 0, -0.08], [0.02, -0.03, -0.08], [0.02, -0.04, -0.06], [0.02, -0.04, -0.04],
+      [0, 0, -0.04], [0, 0, -0.08], [0, -0.03, -0.08], [0, -0.04, -0.06], [0, -0.04, -0.04],
+      [-0.02, 0, -0.04], [-0.02, 0, -0.08], [-0.02, -0.03, -0.08], [-0.02, -0.04, -0.06], [-0.02, -0.04, -0.04],
+      [-0.04, 0, -0.035], [-0.04, 0, -0.065], [-0.04, -0.025, -0.065], [-0.04, -0.035, -0.05], [-0.04, -0.035, -0.035],
+    ];
+
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    // Binary format: 1 byte hand ID + 25 joints × 3 floats (position only) = 1 + 300 = 301 bytes
+    // vs JSON: ~2500 bytes — 8x smaller, zero parse overhead
+    const BUFFER_SIZE = 1 + 25 * 3 * 4; // 301 bytes
+    const sendBuffer = new ArrayBuffer(BUFFER_SIZE);
+    const sendView = new DataView(sendBuffer);
+    const HAND_RIGHT = 1;
+
+    function packAndSend() {
+      const cosA = Math.cos(wristAngle);
+      const sinA = Math.sin(wristAngle);
+
+      sendView.setUint8(0, HAND_RIGHT);
+
+      for (let i = 0; i < 25; i++) {
+        const ox = lerp(OPEN_HAND[i][0], CLOSED_HAND[i][0], fistAmount);
+        const oy = lerp(OPEN_HAND[i][1], CLOSED_HAND[i][1], fistAmount);
+        const oz = lerp(OPEN_HAND[i][2], CLOSED_HAND[i][2], fistAmount);
+
+        const rx = ox * cosA - oz * sinA;
+        const rz = ox * sinA + oz * cosA;
+
+        const offset = 1 + i * 12;
+        sendView.setFloat32(offset, handX + rx, true);
+        sendView.setFloat32(offset + 4, handY + oy, true);
+        sendView.setFloat32(offset + 8, handZ + rz, true);
+      }
+
+      if (ws && ws.readyState === 1) {
+        ws.send(sendBuffer);
+      }
+    }
+
+    // WebSocket — binary mode
+    let ws = null;
+    function connect() {
+      ws = new WebSocket(`ws://${location.host}`);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => { statusEl.textContent = 'Connected — use keys to move hand'; };
+      ws.onclose = () => { statusEl.textContent = 'Disconnected — reconnecting...'; setTimeout(connect, 1000); };
+      ws.onerror = () => {};
+    }
+    connect();
+
+    // Keyboard state
+    const keys = {};
+    document.addEventListener('keydown', (e) => {
+      keys[e.key.toLowerCase()] = true;
+      keys[e.code] = true;
+      const el = document.getElementById('k-' + e.key.toLowerCase());
+      if (el) el.classList.add('active');
+      if (e.key === 'r') { handX = 0; handY = 1.4; handZ = -0.5; wristAngle = 0; fistAmount = 0; }
+      e.preventDefault();
+    });
+    document.addEventListener('keyup', (e) => {
+      keys[e.key.toLowerCase()] = false;
+      keys[e.code] = false;
+      const el = document.getElementById('k-' + e.key.toLowerCase());
+      if (el) el.classList.remove('active');
+    });
+
+    // Input update at 60fps (smooth), send at 30fps (efficient)
+    let sendCounter = 0;
+    function tick() {
+      if (keys['ArrowLeft'])  handX -= MOVE_SPEED;
+      if (keys['ArrowRight']) handX += MOVE_SPEED;
+      if (keys['ArrowUp'])    handY += MOVE_SPEED;
+      if (keys['ArrowDown'])  handY -= MOVE_SPEED;
+      if (keys['w'])          handZ -= MOVE_SPEED;
+      if (keys['s'])          handZ += MOVE_SPEED;
+      if (keys['q'])          wristAngle -= ROT_SPEED;
+      if (keys['e'])          wristAngle += ROT_SPEED;
+      if (keys['1'])          fistAmount = Math.max(0, fistAmount - FIST_SPEED);
+      if (keys['2'])          fistAmount = Math.min(1, fistAmount + FIST_SPEED);
+
+      posEl.textContent = `X: ${handX.toFixed(2)}  Y: ${handY.toFixed(2)}  Z: ${handZ.toFixed(2)}  Rot: ${(wristAngle * 180 / Math.PI).toFixed(0)}°  Fist: ${(fistAmount * 100).toFixed(0)}%`;
+
+      // Send every other frame (~30fps)
+      sendCounter++;
+      if (sendCounter % 2 === 0) {
+        packAndSend();
+      }
+
+      requestAnimationFrame(tick);
+    }
+    tick();
+  </script>
+</body>
+</html>

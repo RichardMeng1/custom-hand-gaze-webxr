@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Eye Gaze Matrix Test</title></head>
+<body>
+<button id="btn" style="padding:30px 60px;font-size:28px;background:#06f;color:#fff;border:none;border-radius:12px">Enter VR</button>
+<script>
+const btn=document.getElementById('btn');
+let gl,prog,pBuf,xrSession,xrRef;
+const VS=`attribute vec3 aPos;uniform mat4 uProj,uView,uModel;void main(){gl_Position=uProj*uView*uModel*vec4(aPos,1.0);}`;
+const FS=`precision mediump float;uniform vec4 uColor;void main(){gl_FragColor=uColor;}`;
+const QUAD=new Float32Array([-1,-1,0,1,-1,0,1,1,0,-1,-1,0,1,1,0,-1,1,0]);
+
+const targets=[];
+for(let i=0;i<9;i++){
+  const angle=(i/8-0.5)*2.0;
+  const x=Math.sin(angle)*3;
+  const y=1.0+(i%3)*0.7;
+  const z=-Math.cos(angle)*3;
+  targets.push({x,y,z,w:0.4,h:0.4,
+    r:0.3+0.7*Math.sin(i*0.7),
+    g:0.3+0.7*Math.sin(i*0.7+2),
+    b:0.3+0.7*Math.sin(i*0.7+4),
+    hit:false,glow:0});
+}
+
+function initGL(c){
+  gl=c.getContext('webgl',{xrCompatible:true});
+  const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,VS);gl.compileShader(vs);
+  const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,FS);gl.compileShader(fs);
+  prog=gl.createProgram();gl.attachShader(prog,vs);gl.attachShader(prog,fs);gl.linkProgram(prog);
+  prog.aPos=gl.getAttribLocation(prog,'aPos');
+  prog.uProj=gl.getUniformLocation(prog,'uProj');
+  prog.uView=gl.getUniformLocation(prog,'uView');
+  prog.uModel=gl.getUniformLocation(prog,'uModel');
+  prog.uColor=gl.getUniformLocation(prog,'uColor');
+  pBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,QUAD,gl.STATIC_DRAW);
+}
+
+function m4(){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);}
+function m4t(x,y,z){const m=m4();m[12]=x;m[13]=y;m[14]=z;return m;}
+function m4s(x,y,z){const m=m4();m[0]=x;m[5]=y;m[10]=z;return m;}
+function m4mul(a,b){const o=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){o[j*4+i]=0;for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];}return o;}
+
+function dq(model,r,g,b){
+  gl.uniformMatrix4fv(prog.uModel,false,model);
+  gl.uniform4f(prog.uColor,r,g,b,1);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+}
+
+let fc=0;
+function onFrame(t,frame){
+  frame.session.requestAnimationFrame(onFrame);
+  fc++;
+  const vpose=frame.getViewerPose(xrRef);
+  if(!vpose)return;
+
+  const layer=frame.session.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+  gl.clearColor(0.02,0.02,0.06,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER,pBuf);
+  gl.enableVertexAttribArray(prog.aPos);
+  gl.vertexAttribPointer(prog.aPos,3,gl.FLOAT,false,0,0);
+
+  // Extract gaze ray using the MATRIX directly (not quaternion decomposition)
+  let hasGaze=false, gox=0,goy=0,goz=0, gdx=0,gdy=0,gdz=-1;
+  
+  for(const src of frame.session.inputSources){
+    if(src.targetRayMode==='gaze'){
+      const p=frame.getPose(src.targetRaySpace,xrRef);
+      if(p){
+        hasGaze=true;
+        const m=p.transform.matrix;
+        // Column 3 = position (m[12],m[13],m[14])
+        gox=m[12]; goy=m[13]; goz=m[14];
+        // Column 2 = -Z forward direction (m[8],m[9],m[10]) — negate for ray
+        gdx=-m[8]; gdy=-m[9]; gdz=-m[10];
+        // Normalize
+        const len=Math.sqrt(gdx*gdx+gdy*gdy+gdz*gdz);
+        if(len>0.001){gdx/=len;gdy/=len;gdz/=len;}
+        
+        if(fc%90===0) console.log('MATRIX gaze: pos=('+gox.toFixed(3)+','+goy.toFixed(3)+','+goz.toFixed(3)+') dir=('+gdx.toFixed(3)+','+gdy.toFixed(3)+','+gdz.toFixed(3)+')');
+      }
+    }
+  }
+
+  // Hit test
+  for(const tgt of targets){
+    tgt.hit=false;
+    if(!hasGaze)continue;
+    if(Math.abs(gdz)<0.001)continue;
+    const tt=(tgt.z-goz)/gdz;
+    if(tt<0||tt>20)continue;
+    const hx=gox+gdx*tt;
+    const hy=goy+gdy*tt;
+    if(Math.abs(hx-tgt.x)<tgt.w && Math.abs(hy-tgt.y)<tgt.h){
+      tgt.hit=true;
+      tgt.glow=Math.min(tgt.glow+0.08,1);
+    }
+    if(!tgt.hit) tgt.glow*=0.9;
+  }
+
+  for(const view of vpose.views){
+    const vp=layer.getViewport(view);
+    gl.viewport(vp.x,vp.y,vp.width,vp.height);
+    gl.uniformMatrix4fv(prog.uProj,false,view.projectionMatrix);
+    gl.uniformMatrix4fv(prog.uView,false,view.transform.inverse.matrix);
+
+    // Floor
+    for(let i=-5;i<=5;i++){
+      dq(m4mul(m4t(i,0,0),m4s(0.003,0.003,10)),0.08,0.08,0.12);
+      dq(m4mul(m4t(0,0,i),m4s(10,0.003,0.003)),0.08,0.08,0.12);
+    }
+
+    // Targets
+    for(const tgt of targets){
+      const s=tgt.hit?1.2:1;
+      const g=tgt.glow;
+      // Border first (slightly larger, white when hit)
+      if(tgt.hit){
+        dq(m4mul(m4t(tgt.x,tgt.y,tgt.z-0.002),m4s(tgt.w*s+0.04,tgt.h*s+0.04,1)),1,1,1);
+      }
+      dq(m4mul(m4t(tgt.x,tgt.y,tgt.z),m4s(tgt.w*s,tgt.h*s,1)),
+        Math.min(tgt.r+g*0.5,1),Math.min(tgt.g+g*0.5,1),Math.min(tgt.b+g*0.5,1));
+    }
+
+    // Reticle crosshair
+    if(hasGaze){
+      const d=3.5;
+      const rx=gox+gdx*d, ry=goy+gdy*d, rz=goz+gdz*d;
+      dq(m4mul(m4t(rx,ry,rz),m4s(0.12,0.006,0.006)),0,1,1);
+      dq(m4mul(m4t(rx,ry,rz),m4s(0.006,0.12,0.006)),0,1,1);
+      dq(m4mul(m4t(rx,ry,rz+0.001),m4s(0.02,0.02,0.001)),1,1,0);
+    } else {
+      dq(m4mul(m4t(0,1.5,-3),m4s(0.2,0.02,0.01)),1,0,0);
+      dq(m4mul(m4t(0,1.5,-3),m4s(0.02,0.2,0.01)),1,0,0);
+    }
+  }
+  gl.disableVertexAttribArray(prog.aPos);
+}
+
+async function start(){
+  const c=document.createElement('canvas');document.body.appendChild(c);initGL(c);
+  try{xrSession=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local'],optionalFeatures:['eye-gaze-interaction']});}
+  catch(e){xrSession=await navigator.xr.requestSession('immersive-vr');}
+  xrSession.updateRenderState({baseLayer:new XRWebGLLayer(xrSession,gl)});
+  xrRef=await xrSession.requestReferenceSpace('local');
+  xrSession.addEventListener('end',()=>{xrSession=null;btn.textContent='Enter VR';btn.disabled=false;});
+  btn.textContent='In VR';btn.disabled=true;
+  xrSession.requestAnimationFrame(onFrame);
+}
+
+(async()=>{
+  if(!navigator.xr)return;
+  if(!await navigator.xr.isSessionSupported('immersive-vr'))return;
+  btn.disabled=false;btn.onclick=start;
+})();
+</script>
+</body>
+</html>

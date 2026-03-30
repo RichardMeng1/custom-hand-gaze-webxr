@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Eye Gaze Sphere Test</title></head>
+<body>
+<button id="btn" style="padding:30px 60px;font-size:28px;background:#06f;color:#fff;border:none;border-radius:12px">Enter VR</button>
+<script>
+// Based directly on eye-matrix.html (confirmed working) — adds sphere targets
+const btn=document.getElementById('btn');
+let gl,prog,pBuf,xrSession,xrRef;
+const VS=`attribute vec3 aPos;uniform mat4 uProj,uView,uModel;void main(){gl_Position=uProj*uView*uModel*vec4(aPos,1.0);}`;
+const FS=`precision mediump float;uniform vec4 uColor;void main(){gl_FragColor=uColor;}`;
+const QUAD=new Float32Array([-1,-1,0,1,-1,0,1,1,0,-1,-1,0,1,1,0,-1,1,0]);
+
+// Sphere geometry
+function makeSphere(r,n){
+  const v=[];
+  for(let lat=0;lat<=n;lat++){
+    const th=lat*Math.PI/n,st=Math.sin(th),ct=Math.cos(th);
+    for(let lon=0;lon<=n;lon++){
+      const ph=lon*2*Math.PI/n;
+      v.push(r*st*Math.cos(ph),r*ct,r*st*Math.sin(ph));
+    }
+  }
+  const idx=[];
+  for(let lat=0;lat<n;lat++)for(let lon=0;lon<n;lon++){
+    const a=lat*(n+1)+lon,b=a+n+1;
+    idx.push(a,b,a+1,b,b+1,a+1);
+  }
+  return{v:new Float32Array(v),i:new Uint16Array(idx)};
+}
+let spVBO,spIBO,spN;
+
+// 6 target spheres
+const spheres=[
+  {x:-1.5,y:1.6,z:-2,hit:false},
+  {x:-0.5,y:2.2,z:-3,hit:false},
+  {x:0.5,y:1.2,z:-2.5,hit:false},
+  {x:1.5,y:1.8,z:-2,hit:false},
+  {x:0,y:2.5,z:-4,hit:false},
+  {x:1,y:1.0,z:-1.5,hit:false},
+];
+const SR=0.15;
+
+function initGL(c){
+  gl=c.getContext('webgl',{xrCompatible:true});
+  const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,VS);gl.compileShader(vs);
+  const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,FS);gl.compileShader(fs);
+  prog=gl.createProgram();gl.attachShader(prog,vs);gl.attachShader(prog,fs);gl.linkProgram(prog);
+  prog.aPos=gl.getAttribLocation(prog,'aPos');
+  prog.uProj=gl.getUniformLocation(prog,'uProj');
+  prog.uView=gl.getUniformLocation(prog,'uView');
+  prog.uModel=gl.getUniformLocation(prog,'uModel');
+  prog.uColor=gl.getUniformLocation(prog,'uColor');
+  pBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,QUAD,gl.STATIC_DRAW);
+  const sp=makeSphere(1.0,10);
+  spVBO=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,spVBO);gl.bufferData(gl.ARRAY_BUFFER,sp.v,gl.STATIC_DRAW);
+  spIBO=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,spIBO);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,sp.i,gl.STATIC_DRAW);
+  spN=sp.i.length;
+}
+
+function m4(){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);}
+function m4t(x,y,z){const m=m4();m[12]=x;m[13]=y;m[14]=z;return m;}
+function m4s(x,y,z){const m=m4();m[0]=x;m[5]=y;m[10]=z;return m;}
+function m4mul(a,b){const o=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){o[j*4+i]=0;for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];}return o;}
+
+function dq(model,r,g,b){
+  gl.bindBuffer(gl.ARRAY_BUFFER,pBuf);
+  gl.vertexAttribPointer(prog.aPos,3,gl.FLOAT,false,0,0);
+  gl.uniformMatrix4fv(prog.uModel,false,model);
+  gl.uniform4f(prog.uColor,r,g,b,1);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+}
+
+function ds(x,y,z,r,cr,cg,cb){
+  gl.bindBuffer(gl.ARRAY_BUFFER,spVBO);
+  gl.vertexAttribPointer(prog.aPos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,spIBO);
+  gl.uniformMatrix4fv(prog.uModel,false,m4mul(m4t(x,y,z),m4s(r,r,r)));
+  gl.uniform4f(prog.uColor,cr,cg,cb,1);
+  gl.drawElements(gl.TRIANGLES,spN,gl.UNSIGNED_SHORT,0);
+}
+
+let fc=0;
+function onFrame(t,frame){
+  frame.session.requestAnimationFrame(onFrame);
+  fc++;
+  const vpose=frame.getViewerPose(xrRef);
+  if(!vpose)return;
+
+  const layer=frame.session.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+  gl.clearColor(0.02,0.02,0.06,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.enableVertexAttribArray(prog.aPos);
+
+  // Gaze ray from matrix (same as eye-matrix.html)
+  let hasGaze=false,gox=0,goy=0,goz=0,gdx=0,gdy=0,gdz=-1;
+  for(const src of frame.session.inputSources){
+    if(src.targetRayMode==='gaze'){
+      const p=frame.getPose(src.targetRaySpace,xrRef);
+      if(p){
+        hasGaze=true;
+        const m=p.transform.matrix;
+        gox=m[12];goy=m[13];goz=m[14];
+        gdx=-m[8];gdy=-m[9];gdz=-m[10];
+        const len=Math.sqrt(gdx*gdx+gdy*gdy+gdz*gdz);
+        if(len>0.001){gdx/=len;gdy/=len;gdz/=len;}
+      }
+    }
+  }
+
+  // Ray-sphere hit test
+  for(const s of spheres){
+    s.hit=false;
+    if(!hasGaze)continue;
+    const dx=s.x-gox,dy=s.y-goy,dz=s.z-goz;
+    const dot=dx*gdx+dy*gdy+dz*gdz;
+    if(dot<0)continue;
+    const cx=gox+gdx*dot-s.x,cy=goy+gdy*dot-s.y,cz=goz+gdz*dot-s.z;
+    if(cx*cx+cy*cy+cz*cz<SR*SR) s.hit=true;
+  }
+
+  for(const view of vpose.views){
+    const vp=layer.getViewport(view);
+    gl.viewport(vp.x,vp.y,vp.width,vp.height);
+    gl.uniformMatrix4fv(prog.uProj,false,view.projectionMatrix);
+    gl.uniformMatrix4fv(prog.uView,false,view.transform.inverse.matrix);
+
+    // Floor grid
+    for(let i=-5;i<=5;i++){
+      dq(m4mul(m4t(i,0,0),m4s(0.003,0.003,10)),0.08,0.08,0.12);
+      dq(m4mul(m4t(0,0,i),m4s(10,0.003,0.003)),0.08,0.08,0.12);
+    }
+
+    // Spheres
+    for(const s of spheres){
+      if(s.hit) ds(s.x,s.y,s.z,SR*1.15,1,0.1,0.1);
+      else ds(s.x,s.y,s.z,SR,0.2,0.5,1);
+    }
+
+    // Gaze reticle
+    if(hasGaze){
+      const d=3.5;
+      const rx=gox+gdx*d,ry=goy+gdy*d,rz=goz+gdz*d;
+      dq(m4mul(m4t(rx,ry,rz),m4s(0.12,0.006,0.006)),0,1,1);
+      dq(m4mul(m4t(rx,ry,rz),m4s(0.006,0.12,0.006)),0,1,1);
+      ds(rx,ry,rz,0.015,1,1,0);
+    } else {
+      // Red cross = no gaze
+      dq(m4mul(m4t(0,1.5,-3),m4s(0.2,0.02,0.01)),1,0,0);
+      dq(m4mul(m4t(0,1.5,-3),m4s(0.02,0.2,0.01)),1,0,0);
+    }
+  }
+  gl.disableVertexAttribArray(prog.aPos);
+}
+
+// Startup — identical to eye-matrix.html
+async function start(){
+  const c=document.createElement('canvas');document.body.appendChild(c);initGL(c);
+  try{xrSession=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local'],optionalFeatures:['eye-gaze-interaction']});}
+  catch(e){xrSession=await navigator.xr.requestSession('immersive-vr');}
+  xrSession.updateRenderState({baseLayer:new XRWebGLLayer(xrSession,gl)});
+  xrRef=await xrSession.requestReferenceSpace('local');
+  xrSession.addEventListener('end',()=>{xrSession=null;btn.textContent='Enter VR';btn.disabled=false;});
+  btn.textContent='In VR';btn.disabled=true;
+  xrSession.requestAnimationFrame(onFrame);
+}
+
+(async()=>{
+  if(!navigator.xr)return;
+  if(!await navigator.xr.isSessionSupported('immersive-vr'))return;
+  btn.disabled=false;btn.onclick=start;
+})();
+</script>
+</body>
+</html>

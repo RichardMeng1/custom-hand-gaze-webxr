@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Hand Stream Test</title></head>
+<body>
+<button id="btn" style="padding:30px 60px;font-size:28px;background:#06f;color:#fff;border:none;border-radius:12px">Enter VR</button>
+<div id="hud" style="position:absolute;top:10px;left:10px;color:#0f0;font-family:monospace;font-size:14px;white-space:pre-wrap;background:rgba(0,0,0,0.8);padding:10px"></div>
+<script>
+const btn=document.getElementById('btn');
+const hudEl=document.getElementById('hud');
+let gl,prog,pBuf,xrSession,xrRef;
+
+const VS=`attribute vec3 aPos;uniform mat4 uProj,uView,uModel;void main(){gl_Position=uProj*uView*uModel*vec4(aPos,1.0);}`;
+const FS=`precision mediump float;uniform vec4 uColor;void main(){gl_FragColor=uColor;}`;
+const QUAD=new Float32Array([-1,-1,0,1,-1,0,1,1,0,-1,-1,0,1,1,0,-1,1,0]);
+
+// Sphere geometry
+function makeSphere(r,n){
+  const v=[];
+  for(let lat=0;lat<=n;lat++){
+    const th=lat*Math.PI/n,st=Math.sin(th),ct=Math.cos(th);
+    for(let lon=0;lon<=n;lon++){
+      const ph=lon*2*Math.PI/n;
+      v.push(r*st*Math.cos(ph),r*ct,r*st*Math.sin(ph));
+    }
+  }
+  const idx=[];
+  for(let lat=0;lat<n;lat++)for(let lon=0;lon<n;lon++){
+    const a=lat*(n+1)+lon,b=a+n+1;
+    idx.push(a,b,a+1,b,b+1,a+1);
+  }
+  return{v:new Float32Array(v),i:new Uint16Array(idx)};
+}
+let spVBO,spIBO,spN;
+
+// Line buffer for bones
+let lineBuf;
+
+// Bone connections (25 joints)
+const BONES=[
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],[8,9],
+  [0,10],[10,11],[11,12],[12,13],[13,14],
+  [0,15],[15,16],[16,17],[17,18],[18,19],
+  [0,20],[20,21],[21,22],[22,23],[23,24],
+];
+
+function initGL(c){
+  gl=c.getContext('webgl',{xrCompatible:true});
+  const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,VS);gl.compileShader(vs);
+  const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,FS);gl.compileShader(fs);
+  prog=gl.createProgram();gl.attachShader(prog,vs);gl.attachShader(prog,fs);gl.linkProgram(prog);
+  prog.aPos=gl.getAttribLocation(prog,'aPos');
+  prog.uProj=gl.getUniformLocation(prog,'uProj');
+  prog.uView=gl.getUniformLocation(prog,'uView');
+  prog.uModel=gl.getUniformLocation(prog,'uModel');
+  prog.uColor=gl.getUniformLocation(prog,'uColor');
+  pBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,QUAD,gl.STATIC_DRAW);
+  const sp=makeSphere(1.0,8);
+  spVBO=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,spVBO);gl.bufferData(gl.ARRAY_BUFFER,sp.v,gl.STATIC_DRAW);
+  spIBO=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,spIBO);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,sp.i,gl.STATIC_DRAW);
+  spN=sp.i.length;
+  lineBuf=gl.createBuffer();
+}
+
+function m4(){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);}
+function m4t(x,y,z){const m=m4();m[12]=x;m[13]=y;m[14]=z;return m;}
+function m4s(x,y,z){const m=m4();m[0]=x;m[5]=y;m[10]=z;return m;}
+function m4mul(a,b){const o=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){o[j*4+i]=0;for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];}return o;}
+
+function dq(model,r,g,b){
+  gl.bindBuffer(gl.ARRAY_BUFFER,pBuf);
+  gl.vertexAttribPointer(prog.aPos,3,gl.FLOAT,false,0,0);
+  gl.uniformMatrix4fv(prog.uModel,false,model);
+  gl.uniform4f(prog.uColor,r,g,b,1);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+}
+
+function ds(x,y,z,r,cr,cg,cb){
+  gl.bindBuffer(gl.ARRAY_BUFFER,spVBO);
+  gl.vertexAttribPointer(prog.aPos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,spIBO);
+  gl.uniformMatrix4fv(prog.uModel,false,m4mul(m4t(x,y,z),m4s(r,r,r)));
+  gl.uniform4f(prog.uColor,cr,cg,cb,1);
+  gl.drawElements(gl.TRIANGLES,spN,gl.UNSIGNED_SHORT,0);
+}
+
+function drawLine(x1,y1,z1,x2,y2,z2,r,g,b){
+  const verts=new Float32Array([x1,y1,z1,x2,y2,z2]);
+  gl.bindBuffer(gl.ARRAY_BUFFER,lineBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,verts,gl.DYNAMIC_DRAW);
+  gl.vertexAttribPointer(prog.aPos,3,gl.FLOAT,false,0,0);
+  gl.uniformMatrix4fv(prog.uModel,false,m4());
+  gl.uniform4f(prog.uColor,r,g,b,1);
+  gl.drawArrays(gl.LINES,0,2);
+}
+
+// --- Hand data state ---
+const jp=new Float32Array(75);
+let hasHand=false;
+let handId=0;
+
+let fc=0;
+function onFrame(t,frame){
+  frame.session.requestAnimationFrame(onFrame);
+  fc++;
+  const vpose=frame.getViewerPose(xrRef);
+  if(!vpose)return;
+
+  const layer=frame.session.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+  gl.clearColor(0.02,0.02,0.06,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.enableVertexAttribArray(prog.aPos);
+
+  for(const view of vpose.views){
+    const vp=layer.getViewport(view);
+    gl.viewport(vp.x,vp.y,vp.width,vp.height);
+    gl.uniformMatrix4fv(prog.uProj,false,view.projectionMatrix);
+    gl.uniformMatrix4fv(prog.uView,false,view.transform.inverse.matrix);
+
+    // Floor grid
+    for(let i=-5;i<=5;i++){
+      dq(m4mul(m4t(i,0,0),m4s(0.003,0.003,10)),0.08,0.08,0.12);
+      dq(m4mul(m4t(0,0,i),m4s(10,0.003,0.003)),0.08,0.08,0.12);
+    }
+
+    // Reference marker at hand default position
+    ds(0,1.4,-0.5,0.03,1,0,0);
+
+    if(hasHand){
+      // Draw joint spheres
+      for(let i=0;i<25;i++){
+        const x=jp[i*3],y=jp[i*3+1],z=jp[i*3+2];
+        if(i===0) ds(x,y,z,0.015,1,0.5,0);        // wrist = orange
+        else if(i%5===4) ds(x,y,z,0.012,0,1,1);    // tips = cyan
+        else ds(x,y,z,0.01,0,1,0.5);                // joints = green
+      }
+      // Draw bones
+      for(const[a,b]of BONES){
+        drawLine(jp[a*3],jp[a*3+1],jp[a*3+2], jp[b*3],jp[b*3+1],jp[b*3+2], 0,0.8,0.2);
+      }
+    } else {
+      // "Waiting" indicator
+      dq(m4mul(m4t(0,1.6,-2),m4s(0.3,0.04,0.001)),0.2,0.2,0);
+    }
+
+    // Data indicator: blinks when receiving
+    if(hasHand && fc%20<10) ds(-1.3,2.15,-1.99,0.015,0,1,1);
+  }
+  gl.disableVertexAttribArray(prog.aPos);
+
+  // HUD update
+  if(fc%30===0){
+    let t=`== HAND STREAM ==\n`;
+    t+=`Hand: ${hasHand?(handId===1?'right':'left'):'waiting...'}\n`;
+    if(hasHand) t+=`Wrist: ${jp[0].toFixed(3)}, ${jp[1].toFixed(3)}, ${jp[2].toFixed(3)}\n`;
+    hudEl.textContent=t;
+  }
+}
+
+async function start(){
+  const c=document.createElement('canvas');document.body.appendChild(c);initGL(c);
+  try{xrSession=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local']});}
+  catch(e){hudEl.textContent='XR Error: '+e.message;return;}
+  xrSession.updateRenderState({baseLayer:new XRWebGLLayer(xrSession,gl)});
+  xrRef=await xrSession.requestReferenceSpace('local');
+  xrSession.addEventListener('end',()=>{xrSession=null;btn.textContent='Enter VR';btn.disabled=false;});
+  btn.textContent='In VR';btn.disabled=true;
+  xrSession.requestAnimationFrame(onFrame);
+}
+
+(async()=>{
+  if(!navigator.xr){hudEl.textContent='No WebXR';return;}
+  if(!await navigator.xr.isSessionSupported('immersive-vr')){hudEl.textContent='VR not supported';return;}
+  btn.disabled=false;btn.onclick=start;
+  hudEl.textContent='Ready';
+})();
+</script>
+</body>
+</html>
